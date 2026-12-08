@@ -1,0 +1,1509 @@
+openapi: 3.0.3
+info:
+  title: DarView API
+  version: 1.0.0
+  description: |
+    REST API contract for the DarView real-estate platform (frontend <-> backend).
+    - Base URL: `{server}/api/v1`
+    - Auth: JWT access token (15 min) + refresh token in httpOnly cookie `darview_rt` (30 days).
+      Send the access token as `Authorization: Bearer <token>`. The refresh flow reads the cookie
+      (`POST /auth/refresh`) and rotates it. Cookie is `httpOnly; sameSite=lax; secure in production`.
+    - Language: `Accept-Language: ar | en` (default `ar`). Translatable fields accept/return
+      `{ ar: string, en: string }` objects unless noted.
+    - Error format is identical on every endpoint (see `ErrorResponse`). `code` is machine-stable,
+      `message` is human-readable and localized when possible.
+servers:
+  - url: http://localhost:4000
+    description: Local development (docker-compose)
+tags:
+  - { name: Auth }
+  - { name: Users }
+  - { name: Properties }
+  - { name: Tours }
+  - { name: Favorites }
+  - { name: Compare }
+  - { name: Reviews }
+  - { name: Notifications }
+  - { name: Uploads }
+  - { name: Admin }
+  - { name: AI }
+paths:
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, phone, password]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                email: { type: string, format: email }
+                phone: { type: string, example: "+201001234567", description: E.164 }
+                password: { type: string, minLength: 8, maxLength: 72, description: Must contain a letter and a digit }
+                role: { $ref: '#/components/schemas/Role', default: BUYER, description: ADMIN is never self-assignable }
+      responses:
+        '201':
+          description: Registered; refresh cookie set
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in with email + password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Logged in; refresh cookie set
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate the refresh cookie and get a new access token
+      description: Reads httpOnly cookie `darview_rt`. No body required.
+      responses:
+        '200':
+          description: New access token; rotated cookie set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accessToken: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Invalidate the refresh token and clear the cookie (bearer optional; the refresh cookie is what is revoked)
+      security: [{ bearerAuth: [] }, {}]
+      responses:
+        '204': { description: Logged out }
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Request a password reset (always 200, never reveals whether the email exists)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: Generic confirmation; outside production the one-time reset token is returned for delivery/testing
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+                  resetToken: { type: string, description: 'Returned only outside production; in production the token is delivered by email' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Reset the password with a one-time token (single use, 1 hour)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token: { type: string }
+                password: { type: string, minLength: 8, maxLength: 72, description: Must contain a letter and a digit }
+      responses:
+        '200':
+          description: Password reset; all sessions are revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Verify the email with a one-time token (single use, 24 hours)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Email verified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Send a fresh verification link (always 200, never reveals whether the email exists or is already verified)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: Generic confirmation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/users/me:
+    patch:
+      tags: [Users]
+      summary: Update own profile (name, phone, avatarUrl, whatsapp, bio)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                phone: { type: string }
+                whatsapp: { type: string, description: E.164, used for owner contact buttons }
+                bio: { type: string, maxLength: 500 }
+                avatarUrl: { type: string, format: uri }
+      responses:
+        '200':
+          description: Updated user
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/users/{id}:
+    get:
+      tags: [Users]
+      summary: Public owner profile (name, avatar, stats, approved listings)
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Public profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/PublicUser' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    PropertyPatchInput:
+      type: object
+      description: All fields optional; only sent fields are updated.
+      properties:
+        title: { $ref: '#/components/schemas/LocalizedString' }
+        description: { $ref: '#/components/schemas/LocalizedString' }
+        type: { $ref: '#/components/schemas/PropertyType' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        price: { type: number, exclusiveMinimum: 0 }
+        currency: { type: string, minLength: 3, maxLength: 3 }
+        area: { type: number, exclusiveMinimum: 0 }
+        rooms: { type: integer, minimum: 0 }
+        bathrooms: { type: integer, minimum: 0 }
+        floor: { type: integer, nullable: true }
+        furnished: { type: boolean }
+        amenities: { type: array, items: { type: string }, maxItems: 30 }
+        city: { type: string }
+        district: { type: string, nullable: true }
+        address: { type: string }
+        lat: { type: number, minimum: -90, maximum: 90, nullable: true }
+        lng: { type: number, minimum: -180, maximum: 180, nullable: true }
+  /api/v1/owner/stats:
+    get:
+      tags: [Properties]
+      summary: Owner dashboard statistics (OWNER) — per-listing performance and last-30-days activity
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Owner stats. viewsByDay covers the last 30 days including today, oldest first.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OwnerStats' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/properties:
+    get:
+      tags: [Properties]
+      summary: Search and filter approved properties
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: 'Full-text over title/description/address; surrounding whitespace is ignored and a blank value means no search' }
+        - { name: city, in: query, schema: { type: string }, description: 'Exact city, case-insensitive; surrounding whitespace is ignored' }
+        - { name: district, in: query, schema: { type: string }, description: 'Exact district, case-insensitive; surrounding whitespace is ignored' }
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/PropertyType' } }
+        - { name: purpose, in: query, schema: { $ref: '#/components/schemas/Purpose' } }
+        - { name: minPrice, in: query, schema: { type: number, minimum: 0 } }
+        - { name: maxPrice, in: query, schema: { type: number, minimum: 0 } }
+        - { name: minArea, in: query, schema: { type: number, minimum: 0 } }
+        - { name: maxArea, in: query, schema: { type: number, minimum: 0 } }
+        - { name: rooms, in: query, schema: { type: integer, minimum: 0 }, description: Exact room count }
+        - { name: furnished, in: query, schema: { type: boolean } }
+        - { name: amenities, in: query, schema: { type: string }, description: Comma-separated amenity keys, all must match }
+        - { name: bbox, in: query, schema: { type: string }, description: "minLng,minLat,maxLng,maxLat (map viewport)" }
+        - { name: near, in: query, schema: { type: string }, description: "lng,lat,radiusKm" }
+        - { name: hasTour, in: query, schema: { type: boolean }, description: Only listings with a published virtual tour when true; only listings without one when false }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, price_asc, price_desc, area_desc, rating] }, default: newest }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Page of property cards
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/PropertyCard' } }
+    post:
+      tags: [Properties]
+      summary: Create a listing (OWNER). Starts as DRAFT.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PropertyInput' }
+      responses:
+        '201':
+          description: Created property
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  property: { $ref: '#/components/schemas/Property' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/properties/mine:
+    get:
+      tags: [Properties]
+      summary: Own listings in any status (OWNER), with per-listing stats
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: status, in: query, description: 'Optional status filter. When omitted, archived (soft-deleted) listings are left out; pass ARCHIVED to list them.', schema: { $ref: '#/components/schemas/PropertyStatus' } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Page of own properties (archived ones only when status=ARCHIVED)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/PropertyCard' } }
+  /api/v1/properties/{id}:
+    get:
+      tags: [Properties]
+      summary: Property details (approved listings are public; owner/admin see own any-status)
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Full property
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  property: { $ref: '#/components/schemas/Property' }
+                  isFavorite: { type: boolean }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Properties]
+      summary: Edit a listing (owner of it, or ADMIN). Partial body — send only the fields to change. Editing an APPROVED listing keeps it live.
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PropertyPatchInput' }
+      responses:
+        '200':
+          description: Updated property
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  property: { $ref: '#/components/schemas/Property' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Properties]
+      summary: Archive a listing (owner or ADMIN). Soft delete; never purged by this call.
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '204': { description: Archived }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/properties/{id}/submit:
+    post:
+      tags: [Properties]
+      summary: Submit a DRAFT listing for admin review (status -> PENDING)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Submitted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  property: { $ref: '#/components/schemas/Property' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/properties/{id}/contact:
+    get:
+      tags: [Properties]
+      summary: Owner contact for this listing (phone + prefilled WhatsApp link). Public, no auth. Each call is counted as an inquiry for owner stats.
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Contact info. `whatsappUrl` is a ready https://wa.me link with a localized prefilled message.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  phone: { type: string, example: "+201001234567" }
+                  whatsapp: { type: string }
+                  whatsappUrl: { type: string, format: uri }
+                  ownerName: { type: string }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/properties/{id}/images:
+    post:
+      tags: [Uploads]
+      summary: Upload listing photos (multipart, field `files[]`, up to 10, jpeg/png/webp, max 8 MB each)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                files: { type: array, items: { type: string, format: binary } }
+      responses:
+        '201':
+          description: Added images
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  images: { type: array, items: { $ref: '#/components/schemas/PropertyImage' } }
+        '413': { description: Payload too large }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/properties/{id}/images/reorder:
+    patch:
+      tags: [Properties]
+      summary: Reorder gallery images; first image is the cover
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [imageIds]
+              properties:
+                imageIds: { type: array, items: { type: string, format: uuid }, description: Full ordered list }
+      responses:
+        '200':
+          description: Reordered images
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  images: { type: array, items: { $ref: '#/components/schemas/PropertyImage' } }
+  /api/v1/properties/{id}/images/{imageId}:
+    delete:
+      tags: [Properties]
+      summary: Delete one gallery image
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+        - { name: imageId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/properties/{id}/panoramas:
+    post:
+      tags: [Uploads]
+      summary: Upload a 360 equirectangular panorama (multipart field `file`, jpeg/png/webp, max 25 MB, min 2:1 aspect)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '201':
+          description: Panorama stored; attach it to a tour scene
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  panorama: { $ref: '#/components/schemas/Panorama' }
+        '413': { description: Payload too large }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/properties/{id}/tour/manage:
+    get:
+      tags: [Tours]
+      summary: The owner's (or an admin's) view of a tour, in any listing status
+      description: >-
+        Same payload as the public viewer endpoint, but answered for a draft or pending
+        listing too, for its owner and for admins. The public endpoint keeps answering
+        404 for a non-approved listing.
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Tour graph. May have zero scenes.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tour: { $ref: '#/components/schemas/Tour' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/properties/{id}/tour:
+    get:
+      tags: [Tours]
+      summary: Full virtual tour for the viewer (scenes + hotspots, ordered)
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Tour graph. May have zero scenes.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tour: { $ref: '#/components/schemas/Tour' }
+  /api/v1/properties/{id}/tour/scenes:
+    post:
+      tags: [Tours]
+      summary: Add a scene (room) to the tour
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, panoramaId]
+              properties:
+                name: { $ref: '#/components/schemas/LocalizedString' }
+                panoramaId: { type: string, format: uuid, description: From POST /panoramas }
+                order: { type: integer, minimum: 0, description: Defaults to append }
+                initialYaw: { type: number, default: 0, description: "Radians, viewer start heading" }
+                initialPitch: { type: number, default: 0 }
+      responses:
+        '201':
+          description: Scene created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  scene: { $ref: '#/components/schemas/TourScene' }
+  /api/v1/tours/scenes/{sceneId}:
+    patch:
+      tags: [Tours]
+      summary: Edit a scene (name, order, panorama, initial view)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sceneId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { $ref: '#/components/schemas/LocalizedString' }
+                panoramaId: { type: string, format: uuid }
+                order: { type: integer, minimum: 0 }
+                initialYaw: { type: number }
+                initialPitch: { type: number }
+      responses:
+        '200':
+          description: Scene updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  scene: { $ref: '#/components/schemas/TourScene' }
+    delete:
+      tags: [Tours]
+      summary: Delete a scene and its hotspots
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sceneId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Deleted }
+  /api/v1/tours/scenes/{sceneId}/hotspots:
+    post:
+      tags: [Tours]
+      summary: Add a navigation hotspot to a scene
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sceneId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [yaw, pitch, targetSceneId]
+              properties:
+                yaw: { type: number, description: "Radians, -PI..PI" }
+                pitch: { type: number, description: "Radians, -PI/2..PI/2" }
+                label: { $ref: '#/components/schemas/LocalizedString' }
+                targetSceneId: { type: string, format: uuid, description: Scene this hotspot navigates to (same tour) }
+      responses:
+        '201':
+          description: Hotspot created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hotspot: { $ref: '#/components/schemas/Hotspot' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/tours/hotspots/{hotspotId}:
+    patch:
+      tags: [Tours]
+      summary: Move or retarget a hotspot
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: hotspotId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                yaw: { type: number }
+                pitch: { type: number }
+                label: { $ref: '#/components/schemas/LocalizedString' }
+                targetSceneId: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Hotspot updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hotspot: { $ref: '#/components/schemas/Hotspot' }
+    delete:
+      tags: [Tours]
+      summary: Delete a hotspot
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: hotspotId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Deleted }
+  /api/v1/favorites:
+    get:
+      tags: [Favorites]
+      summary: Own favorites
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Page of favorited properties
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/PropertyCard' } }
+  /api/v1/favorites/ids:
+    get:
+      tags: [Favorites]
+      summary: Ids of all own favorited (approved) properties, unpaged
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: All saved property ids
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ids: { type: array, items: { type: string, format: uuid } }
+  /api/v1/favorites/{propertyId}:
+    put:
+      tags: [Favorites]
+      summary: Add to favorites (idempotent)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: propertyId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Favorited
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  isFavorite: { type: boolean, example: true }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Favorites]
+      summary: Remove from favorites (idempotent)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: propertyId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Unfavorited
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  isFavorite: { type: boolean, example: false }
+  /api/v1/compare:
+    get:
+      tags: [Compare]
+      summary: Side-by-side comparison of up to 4 properties
+      parameters:
+        - { name: ids, in: query, required: true, schema: { type: string }, description: "Comma-separated property UUIDs, 2-4" }
+      responses:
+        '200':
+          description: Properties plus a derived diff matrix; ids that are no longer visible are listed in `missing` instead of failing the request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  properties: { type: array, items: { $ref: '#/components/schemas/Property' } }
+                  best: { $ref: '#/components/schemas/CompareBest' }
+                  missing: { type: array, items: { type: string, format: uuid }, description: 'Ids that were not found or no longer approved' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/comparisons:
+    get:
+      tags: [Compare]
+      summary: Saved comparisons
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Saved comparison sets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  comparisons: { type: array, items: { $ref: '#/components/schemas/Comparison' } }
+    post:
+      tags: [Compare]
+      summary: Save a comparison set
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [propertyIds]
+              properties:
+                name: { type: string, maxLength: 80 }
+                propertyIds: { type: array, minItems: 2, maxItems: 4, items: { type: string, format: uuid } }
+      responses:
+        '201':
+          description: Saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  comparison: { $ref: '#/components/schemas/Comparison' }
+  /api/v1/comparisons/{id}:
+    delete:
+      tags: [Compare]
+      summary: Delete a saved comparison
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/properties/{id}/reviews:
+    get:
+      tags: [Reviews]
+      summary: Reviews for a property, plus the caller's own review when signed in
+      description: >-
+        Public. With a Bearer token the response also names the caller's own review (mine) and the
+        page of this list it sits on (minePage), so a reader whose review has been pushed past the
+        first page is not offered the review form again.
+      security: [{ bearerAuth: [] }, {}]
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Page of reviews with average, and the caller's own review
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/Review' } }
+                      averageRating: { type: number, example: 4.3 }
+                      mine:
+                        allOf: [{ $ref: '#/components/schemas/Review' }]
+                        nullable: true
+                        description: The caller's own review of this property, or null
+                      minePage: { type: integer, nullable: true, example: 2, description: Page of this list holding the caller's review }
+    post:
+      tags: [Reviews]
+      summary: Add a review (one per user per property)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rating]
+              properties:
+                rating: { type: integer, minimum: 1, maximum: 5 }
+                comment: { type: string, maxLength: 1000 }
+      responses:
+        '201':
+          description: Review created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  review: { $ref: '#/components/schemas/Review' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/reviews/{id}:
+    delete:
+      tags: [Reviews]
+      summary: Delete a review (author or ADMIN)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/notifications:
+    get:
+      tags: [Notifications]
+      summary: Own notifications, newest first
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: unreadOnly, in: query, schema: { type: boolean } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Page of notifications + unread count
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/Notification' } }
+                      unreadCount: { type: integer }
+  /api/v1/notifications/{id}/read:
+    patch:
+      tags: [Notifications]
+      summary: Mark one notification read
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notification: { $ref: '#/components/schemas/Notification' }
+  /api/v1/notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Mark all notifications read
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Number marked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  updated: { type: integer }
+  /api/v1/uploads:
+    post:
+      tags: [Uploads]
+      summary: Generic upload (avatar etc.). Multipart field `file`. `?kind=avatar`
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: kind, in: query, required: true, schema: { type: string, enum: [avatar] } }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '201':
+          description: Stored file
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url: { type: string, format: uri }
+  /api/v1/admin/stats:
+    get:
+      tags: [Admin]
+      summary: Platform statistics (ADMIN)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Counts and trends
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminStats' }
+  /api/v1/admin/users:
+    get:
+      tags: [Admin]
+      summary: List users (ADMIN)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: Name, email or phone }
+        - { name: role, in: query, schema: { $ref: '#/components/schemas/Role' } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Page of users
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/User' } }
+  /api/v1/admin/users/{id}:
+    patch:
+      tags: [Admin]
+      summary: Change role or ban/unban (ADMIN). Admins cannot demote themselves.
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: { $ref: '#/components/schemas/Role' }
+                banned: { type: boolean }
+      responses:
+        '200':
+          description: Updated user
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/admin/properties:
+    get:
+      tags: [Admin]
+      summary: List properties by status for moderation (ADMIN)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/PropertyStatus' }, default: PENDING }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Page of properties
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/PropertyCard' } }
+  /api/v1/admin/properties/{id}/approve:
+    post:
+      tags: [Admin]
+      summary: Approve a PENDING listing (notifies owner)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Approved property
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  property: { $ref: '#/components/schemas/Property' }
+  /api/v1/admin/properties/{id}/reject:
+    post:
+      tags: [Admin]
+      summary: Reject a PENDING listing with a reason (notifies owner)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 3, maxLength: 500 }
+      responses:
+        '200':
+          description: Rejected property
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  property: { $ref: '#/components/schemas/Property' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/admin/maintenance/cleanup:
+    post:
+      tags: [Admin]
+      summary: Run retention cleanup (serverless cron)
+      description: >-
+        Runs the same retention cleanup the long-running server does every
+        24h (old property views, expired refresh/password-reset tokens, read
+        notifications older than 90 days, orphan panoramas). For Vercel
+        serverless: call on a schedule (Vercel Cron or an external cron
+        service) with Authorization: Bearer <CRON_SECRET>. Without
+        CRON_SECRET configured it answers 503.
+      security: [{ cronSecret: [] }]
+      responses:
+        '200':
+          description: Cleanup counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cleanup:
+                    type: object
+                    properties:
+                      viewsDeleted: { type: integer }
+                      tokensDeleted: { type: integer }
+                      panoramasDeleted: { type: integer }
+                      notificationsDeleted: { type: integer }
+                      passwordResetsDeleted: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/ai/search:
+    get:
+      tags: [AI]
+      summary: Natural-language search ("3BR apartment in New Cairo under 3M"). Preview feature.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 3 } }
+      responses:
+        '200':
+          description: Parsed intent + matching results (same shape as GET /properties)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/PropertyCard' } }
+                      parsed: { $ref: '#/components/schemas/SearchIntent' }
+  /api/v1/ai/room-recognition/{panoramaId}:
+    get:
+      tags: [AI]
+      summary: Suggested room label for a panorama. Preview heuristic, not a trained model.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: panoramaId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Suggestion with confidence 0..1
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  suggestion: { $ref: '#/components/schemas/RoomSuggestion' }
+  /api/v1/ai/properties/{id}/tags:
+    post:
+      tags: [AI]
+      summary: Suggested amenity tags for a listing from its text. Preview.
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Suggested tags (not persisted automatically)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tags: { type: array, items: { type: string } }
+  /api/v1/ai/properties/{id}/quality-flags:
+    get:
+      tags: [AI]
+      summary: Listing quality flags (missing photos, thin description, price outlier). Preview heuristic.
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Flags and a 0..100 quality score
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  score: { type: integer, example: 72 }
+                  flags: { type: array, items: { $ref: '#/components/schemas/QualityFlag' } }
+  /api/v1/health:
+    get:
+      tags: [Admin]
+      summary: Liveness/readiness (checks DB)
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  db: { type: string, example: up }
+                  version: { type: string }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    cronSecret:
+      type: http
+      scheme: bearer
+      bearerFormat: CronSecret
+  parameters:
+    IdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 12 }
+  responses:
+    Unauthorized:
+      description: Missing/expired token or bad credentials
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: UNAUTHORIZED, message: "Authentication required" } }
+    ServiceUnavailable:
+      description: Feature not configured (e.g. CRON_SECRET missing for the cleanup endpoint)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: SERVICE_UNAVAILABLE, message: "Maintenance cleanup is not configured (CRON_SECRET)" } }
+    Forbidden:
+      description: Authenticated but not allowed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: FORBIDDEN, message: "You do not own this resource" } }
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: NOT_FOUND, message: "Property not found" } }
+    Conflict:
+      description: State conflict (duplicate email, wrong status, duplicate review)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example: { error: { code: CONFLICT, message: "Email already registered" } }
+    ValidationError:
+      description: Request failed validation
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: "Invalid request body"
+              details: { price: ["must be positive"] }
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { $ref: '#/components/schemas/ErrorCode' }
+            message: { type: string }
+            details: { type: object, additionalProperties: { type: array, items: { type: string } }, description: Field-level errors, present for VALIDATION_ERROR }
+    ErrorCode:
+      type: string
+      enum: [VALIDATION_ERROR, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, CONFLICT, RATE_LIMITED, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, SERVICE_UNAVAILABLE, INTERNAL_ERROR]
+    LocalizedString:
+      type: object
+      required: [ar, en]
+      properties:
+        ar: { type: string }
+        en: { type: string }
+    Role:
+      type: string
+      enum: [BUYER, OWNER, ADMIN]
+    Purpose:
+      type: string
+      enum: [SALE, RENT]
+    PropertyType:
+      type: string
+      enum: [APARTMENT, VILLA, STUDIO, DUPLEX, PENTHOUSE, OFFICE, LAND, COMMERCIAL]
+    PropertyStatus:
+      type: string
+      enum: [DRAFT, PENDING, APPROVED, REJECTED, ARCHIVED]
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string }
+        whatsapp: { type: string, nullable: true }
+        bio: { type: string, nullable: true }
+        avatarUrl: { type: string, nullable: true }
+        role: { $ref: '#/components/schemas/Role' }
+        banned: { type: boolean }
+        emailVerified: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    PublicUser:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        avatarUrl: { type: string, nullable: true }
+        bio: { type: string, nullable: true }
+        listingsCount: { type: integer }
+        memberSince: { type: string, format: date-time }
+    AuthResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        user: { $ref: '#/components/schemas/User' }
+    Paginated:
+      type: object
+      properties:
+        data: { type: array, items: {} }
+        pagination:
+          type: object
+          properties:
+            page: { type: integer }
+            limit: { type: integer }
+            total: { type: integer }
+            totalPages: { type: integer }
+    PropertyCard:
+      type: object
+      description: List/search representation
+      properties:
+        id: { type: string, format: uuid }
+        title: { $ref: '#/components/schemas/LocalizedString' }
+        price: { type: number }
+        currency: { type: string, example: EGP }
+        type: { $ref: '#/components/schemas/PropertyType' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        area: { type: number, description: square meters }
+        rooms: { type: integer }
+        bathrooms: { type: integer }
+        city: { type: string }
+        district: { type: string, nullable: true }
+        coverImageUrl: { type: string, nullable: true }
+        status: { $ref: '#/components/schemas/PropertyStatus' }
+        hasTour: { type: boolean }
+        ratingAvg: { type: number }
+        ratingCount: { type: integer }
+        viewCount: { type: integer }
+        favoriteCount: { type: integer }
+        lat: { type: number, nullable: true }
+        lng: { type: number, nullable: true }
+        createdAt: { type: string, format: date-time }
+    Property:
+      allOf:
+        - $ref: '#/components/schemas/PropertyCard'
+        - type: object
+          properties:
+            description: { $ref: '#/components/schemas/LocalizedString' }
+            address: { type: string }
+            floor: { type: integer, nullable: true }
+            furnished: { type: boolean }
+            amenities: { type: array, items: { type: string } }
+            images: { type: array, items: { $ref: '#/components/schemas/PropertyImage' } }
+            panoramas: { type: array, items: { $ref: '#/components/schemas/Panorama' } }
+            owner: { $ref: '#/components/schemas/PublicUser' }
+            rejectionReason: { type: string, nullable: true }
+            updatedAt: { type: string, format: date-time }
+    PropertyInput:
+      type: object
+      required: [title, description, type, purpose, price, area, rooms, bathrooms, city, address]
+      properties:
+        title: { $ref: '#/components/schemas/LocalizedString' }
+        description: { $ref: '#/components/schemas/LocalizedString' }
+        type: { $ref: '#/components/schemas/PropertyType' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        price: { type: number, exclusiveMinimum: 0 }
+        currency: { type: string, default: EGP, minLength: 3, maxLength: 3 }
+        area: { type: number, exclusiveMinimum: 0 }
+        rooms: { type: integer, minimum: 0 }
+        bathrooms: { type: integer, minimum: 0 }
+        floor: { type: integer, nullable: true }
+        furnished: { type: boolean, default: false }
+        amenities: { type: array, items: { type: string }, maxItems: 30 }
+        city: { type: string }
+        district: { type: string, nullable: true }
+        address: { type: string }
+        lat: { type: number, minimum: -90, maximum: 90, nullable: true }
+        lng: { type: number, minimum: -180, maximum: 180, nullable: true }
+    PropertyImage:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        url: { type: string }
+        order: { type: integer }
+    Panorama:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        url: { type: string }
+        width: { type: integer }
+        height: { type: integer }
+        createdAt: { type: string, format: date-time }
+    Tour:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        propertyId: { type: string, format: uuid }
+        startSceneId: { type: string, format: uuid, nullable: true, description: "Scene the viewer opens on; null when the tour has no scenes" }
+        scenes: { type: array, items: { $ref: '#/components/schemas/TourScene' } }
+    TourScene:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { $ref: '#/components/schemas/LocalizedString' }
+        order: { type: integer }
+        panoramaUrl: { type: string, description: Equirectangular image, 2:1 aspect }
+        panoramaId: { type: string, format: uuid }
+        initialYaw: { type: number }
+        initialPitch: { type: number }
+        hotspots: { type: array, items: { $ref: '#/components/schemas/Hotspot' } }
+    Hotspot:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        yaw: { type: number, description: "Radians" }
+        pitch: { type: number, description: "Radians" }
+        label: { $ref: '#/components/schemas/LocalizedString' }
+        targetSceneId: { type: string, format: uuid }
+    Review:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        rating: { type: integer }
+        comment: { type: string, nullable: true }
+        author: { $ref: '#/components/schemas/PublicUser' }
+        createdAt: { type: string, format: date-time }
+    Comparison:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, nullable: true }
+        propertyIds: { type: array, items: { type: string, format: uuid } }
+        createdAt: { type: string, format: date-time }
+    CompareBest:
+      type: object
+      description: Index into the returned properties array
+      properties:
+        cheapest: { type: integer }
+        largest: { type: integer }
+        bestRated: { type: integer }
+        bestPricePerSqm: { type: integer }
+    Notification:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, enum: [LISTING_APPROVED, LISTING_REJECTED, NEW_REVIEW, NEW_FAVORITE, SYSTEM] }
+        title: { $ref: '#/components/schemas/LocalizedString' }
+        body: { $ref: '#/components/schemas/LocalizedString' }
+        data: { type: object, nullable: true, description: "Deep-link payload, e.g. propertyId of the related listing" }
+        readAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+    AdminStats:
+      type: object
+      properties:
+        users: { type: object, properties: { total: { type: integer }, owners: { type: integer }, newThisMonth: { type: integer } } }
+        properties: { type: object, properties: { total: { type: integer }, byStatus: { type: object, additionalProperties: { type: integer } } } }
+        pendingReviews: { type: integer }
+        recentProperties: { type: array, items: { $ref: '#/components/schemas/PropertyCard' } }
+    OwnerStats:
+      type: object
+      properties:
+        totals:
+          type: object
+          properties:
+            listings: { type: integer }
+            views: { type: integer }
+            favorites: { type: integer }
+            inquiries: { type: integer, description: Contact-button reveals across all listings }
+            reviews: { type: integer }
+        perListing:
+          type: array
+          items:
+            type: object
+            properties:
+              propertyId: { type: string, format: uuid }
+              title: { $ref: '#/components/schemas/LocalizedString' }
+              status: { $ref: '#/components/schemas/PropertyStatus' }
+              views: { type: integer }
+              favorites: { type: integer }
+              inquiries: { type: integer }
+              ratingAvg: { type: number }
+              ratingCount: { type: integer }
+        viewsByDay:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, format: date }
+              views: { type: integer }
+              inquiries: { type: integer }
+    SearchIntent:
+      type: object
+      properties:
+        q: { type: string }
+        filters: { type: object, description: Same keys as GET /properties query params }
+    RoomSuggestion:
+      type: object
+      properties:
+        name:
+          allOf: [{ $ref: '#/components/schemas/LocalizedString' }]
+          nullable: true
+          description: null with confidence 0 when no room signal exists
+        confidence: { type: number, minimum: 0, maximum: 1 }
+    QualityFlag:
+      type: object
+      properties:
+        code: { type: string, enum: [MISSING_PHOTOS, FEW_PHOTOS, THIN_DESCRIPTION, NO_TOUR, PRICE_OUTLIER, MISSING_LOCATION, MISSING_AMENITIES] }
+        severity: { type: string, enum: [info, warning, critical] }
+        message: { $ref: '#/components/schemas/LocalizedString' }
+security: []

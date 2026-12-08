@@ -1,0 +1,326 @@
+// DarView database schema (Prisma / PostgreSQL)
+// This file is the single source of truth. /database/schema.sql and the ERD
+// are generated from it and must stay in sync.
+
+generator client {
+  provider = "prisma-client-js"
+  // Required for the Neon driver adapter used on Vercel serverless
+  // (src/lib/prisma.ts). The standard client (no adapter) keeps working
+  // exactly as before for local dev and tests.
+  previewFeatures = ["driverAdapters"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  BUYER
+  OWNER
+  ADMIN
+}
+
+enum Purpose {
+  SALE
+  RENT
+}
+
+enum PropertyType {
+  APARTMENT
+  VILLA
+  STUDIO
+  DUPLEX
+  PENTHOUSE
+  OFFICE
+  LAND
+  COMMERCIAL
+}
+
+enum PropertyStatus {
+  DRAFT
+  PENDING
+  APPROVED
+  REJECTED
+  ARCHIVED
+}
+
+enum NotificationType {
+  LISTING_APPROVED
+  LISTING_REJECTED
+  NEW_REVIEW
+  NEW_FAVORITE
+  SYSTEM
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String   @db.VarChar(80)
+  email        String   @unique @db.VarChar(255)
+  phone        String   @db.VarChar(20)
+  whatsapp     String?  @db.VarChar(20)
+  bio          String?  @db.VarChar(500)
+  avatarUrl    String?
+  role         Role     @default(BUYER)
+  banned       Boolean  @default(false)
+  emailVerified Boolean @default(false)
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  refreshTokens RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
+  emailVerificationTokens EmailVerificationToken[]
+  properties    Property[]
+  favorites     Favorite[]
+  reviews       Review[]
+  notifications Notification[]
+  comparisons   Comparison[]
+
+  @@index([role])
+  @@index([createdAt(sort: Desc)])
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  tokenHash  String    @unique // sha256 of the opaque token; the raw token never touches the DB
+  userId     String    @db.Uuid
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  replacedBy String?   @db.Uuid // rotation audit trail
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// One-shot password-reset token. Same pattern as RefreshToken: the raw value
+// is emailed (via Resend) and only its sha256 is stored. Single use (usedAt),
+// short-lived (1h). Outside production the token is also returned once by the
+// endpoint so the flow stays testable without a mail provider.
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  tokenHash String    @unique // sha256 of the opaque token; the raw token never touches the DB
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}
+
+// One-shot email-verification token. Same pattern as PasswordResetToken:
+// the raw value is emailed and only its sha256 is stored. Single use
+// (usedAt), short-lived (24h). Sent on registration and on demand via
+// POST /auth/resend-verification.
+model EmailVerificationToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  tokenHash String    @unique // sha256 of the opaque token; the raw token never touches the DB
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@map("email_verification_tokens")
+}
+
+model Property {
+  id              String         @id @default(uuid()) @db.Uuid
+  titleAr         String         @db.VarChar(140)
+  titleEn         String         @db.VarChar(140)
+  descriptionAr   String         @db.VarChar(4000)
+  descriptionEn   String         @db.VarChar(4000)
+  type            PropertyType
+  purpose         Purpose
+  price           Decimal        @db.Decimal(14, 2)
+  currency        String         @default("EGP") @db.Char(3)
+  area            Float          // square meters
+  rooms           Int
+  bathrooms       Int
+  floor           Int?
+  furnished       Boolean        @default(false)
+  amenities       String[]       @default([])
+  city            String         @db.VarChar(80)
+  district        String?        @db.VarChar(80)
+  address         String         @db.VarChar(255)
+  lat             Float?
+  lng             Float?
+  status          PropertyStatus @default(DRAFT)
+  rejectionReason String?        @db.VarChar(500)
+  viewCount       Int            @default(0)
+  ratingAvg       Float          @default(0) // denormalized, maintained by the reviews module
+  ratingCount     Int            @default(0) // denormalized, maintained by the reviews module
+  ownerId         String         @db.Uuid
+  owner           User           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  images    PropertyImage[]
+  panoramas Panorama[]
+  tour      Tour?
+  favorites Favorite[]
+  reviews   Review[]
+  views         PropertyView[]
+  contactEvents ContactEvent[]
+
+  @@index([status, purpose, type, city])
+  @@index([price])
+  @@index([lat, lng])
+  @@index([ownerId, status])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([status, ratingAvg(sort: Desc)])
+  @@map("properties")
+}
+
+model PropertyImage {
+  id         String   @id @default(uuid()) @db.Uuid
+  propertyId String   @db.Uuid
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  url        String
+  order      Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@unique([propertyId, order])
+  @@index([propertyId])
+  @@map("property_images")
+}
+
+model Panorama {
+  id         String   @id @default(uuid()) @db.Uuid
+  propertyId String   @db.Uuid
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  url        String
+  width      Int
+  height     Int
+  createdAt  DateTime @default(now())
+
+  @@index([propertyId])
+  @@map("panoramas")
+}
+
+model Tour {
+  id         String      @id @default(uuid()) @db.Uuid
+  propertyId String      @unique @db.Uuid
+  property   Property    @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  scenes     TourScene[]
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+
+  @@map("tours")
+}
+
+model TourScene {
+  id           String   @id @default(uuid()) @db.Uuid
+  tourId       String   @db.Uuid
+  tour         Tour     @relation(fields: [tourId], references: [id], onDelete: Cascade)
+  nameAr       String   @db.VarChar(80)
+  nameEn       String   @db.VarChar(80)
+  panoramaId   String   @db.Uuid
+  order        Int
+  initialYaw   Float    @default(0) // radians
+  initialPitch Float    @default(0) // radians
+
+  hotspots Hotspot[]
+
+  @@unique([tourId, order])
+  @@index([tourId])
+  @@map("tour_scenes")
+}
+
+model Hotspot {
+  id            String    @id @default(uuid()) @db.Uuid
+  sceneId       String    @db.Uuid
+  scene         TourScene @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+  yaw           Float // radians, -PI..PI
+  pitch         Float // radians, -PI/2..PI/2
+  labelAr       String?   @db.VarChar(80)
+  labelEn       String?   @db.VarChar(80)
+  targetSceneId String    @db.Uuid // references tour_scenes.id (enforced in service; same-tour check)
+
+  @@index([sceneId])
+  @@map("hotspots")
+}
+
+model Favorite {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  propertyId String   @db.Uuid
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@unique([userId, propertyId])
+  @@index([propertyId])
+  @@map("favorites")
+}
+
+model Review {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  propertyId String   @db.Uuid
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  rating     Int // 1..5 (CHECK constraint in SQL)
+  comment    String?  @db.VarChar(1000)
+  createdAt  DateTime @default(now())
+
+  @@unique([userId, propertyId])
+  @@index([propertyId])
+  @@map("reviews")
+}
+
+model Notification {
+  id        String           @id @default(uuid()) @db.Uuid
+  userId    String           @db.Uuid
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      NotificationType
+  titleAr   String           @db.VarChar(140)
+  titleEn   String           @db.VarChar(140)
+  bodyAr    String           @db.VarChar(500)
+  bodyEn    String           @db.VarChar(500)
+  data      Json?
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+model PropertyView {
+  id         String   @id @default(uuid()) @db.Uuid
+  propertyId String   @db.Uuid
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  viewerKey  String?  @db.VarChar(64)
+  createdAt  DateTime @default(now())
+
+  @@index([propertyId, createdAt])
+  @@map("property_views")
+}
+
+model ContactEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  propertyId String   @db.Uuid
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@index([propertyId, createdAt])
+  @@map("contact_events")
+}
+
+model Comparison {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @db.Uuid
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name        String?  @db.VarChar(80)
+  propertyIds String[] @default([]) // 2..4 ids, order preserved
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@map("comparisons")
+}

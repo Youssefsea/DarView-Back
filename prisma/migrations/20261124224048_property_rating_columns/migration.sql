@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "properties" ADD COLUMN     "ratingAvg" DOUBLE PRECISION NOT NULL DEFAULT 0,
+ADD COLUMN     "ratingCount" INTEGER NOT NULL DEFAULT 0;
