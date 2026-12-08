@@ -14,9 +14,14 @@ import type { Response } from 'express';
 
 export const authRouter = Router();
 
-// The app dials these numbers and builds wa.me links from them, and the profile form has always
-// demanded the international form. A local number like 01012345678 was accepted here, which created
-// accounts that could not save their own profile and whose WhatsApp button went nowhere.
+// Do not allow browsers/proxies to cache authentication responses or tokens.
+authRouter.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
+
+// The profile form and WhatsApp links require an international phone number.
 const phoneRegex = /^\+[0-9]{7,15}$/;
 
 const registerSchema = z.object({
@@ -37,32 +42,97 @@ const loginSchema = z.object({
   password: z.string().min(1),
 });
 
-// Cross-site refresh cookie: the web app and the API live on different
-// subdomains of vercel.app, which is a public suffix, so they are cross-site
-// and a SameSite=Lax cookie is never sent with fetch() calls — the session
-// would be lost on every page reload. SameSite=None requires Secure, so it
-// is only used when the cookie is Secure (production); plain-HTTP local dev
-// keeps Lax (same-site there anyway).
-function refreshCookieOptions(): { httpOnly: boolean; sameSite: 'none' | 'lax'; secure: boolean; path: string } {
+/**
+ * In production, the frontend and API may be on different Vercel sites.
+ * SameSite=None is therefore required for cross-site fetch requests, and
+ * browsers require Secure whenever SameSite=None is used.
+ *
+ * Local HTTP development keeps SameSite=Lax unless cookieSecure is enabled.
+ */
+function refreshCookieOptions(): {
+  httpOnly: boolean;
+  sameSite: 'none' | 'lax';
+  secure: boolean;
+  path: string;
+} {
+  const secure = config.env === 'production' || config.jwt.cookieSecure;
+
   return {
     httpOnly: true,
-    sameSite: config.jwt.cookieSecure ? 'none' : 'lax',
-    secure: config.jwt.cookieSecure,
+    sameSite: secure ? 'none' : 'lax',
+    secure,
     path: '/api/v1/auth',
   };
 }
 
 function setRefreshCookie(res: Response, raw: string, expiresAt: Date) {
-  res.cookie(config.jwt.refreshCookieName, raw, { ...refreshCookieOptions(), expires: expiresAt });
+  res.cookie(config.jwt.refreshCookieName, raw, {
+    ...refreshCookieOptions(),
+    expires: expiresAt,
+  });
 }
 
-async function issueSession(res: Response, userId: string, role: 'BUYER' | 'OWNER' | 'ADMIN') {
+function clearRefreshCookie(res: Response) {
+  // The path and security attributes must match the original cookie.
+  res.clearCookie(config.jwt.refreshCookieName, refreshCookieOptions());
+}
+
+/**
+ * Creates a new login session. When the browser already has a refresh token,
+ * revoke that token and create the new one in the same DB transaction.
+ * Other devices' sessions are deliberately left untouched.
+ */
+async function issueSession(
+  res: Response,
+  userId: string,
+  role: 'BUYER' | 'OWNER' | 'ADMIN',
+  previousRefreshToken?: string,
+) {
   const accessToken = signAccessToken(userId, role);
   const { raw, hash } = generateRefreshToken();
-  const expiresAt = new Date(Date.now() + config.jwt.refreshTtlDays * 24 * 3600 * 1000);
-  await prisma.refreshToken.create({ data: { tokenHash: hash, userId, expiresAt } });
+  const expiresAt = new Date(Date.now() + config.jwt.refreshTtlDays * 24 * 60 * 60 * 1000);
+
+  await prisma.$transaction(async (tx) => {
+    if (previousRefreshToken) {
+      await tx.refreshToken.updateMany({
+        where: {
+          tokenHash: hashRefreshToken(previousRefreshToken),
+          revokedAt: null,
+        },
+        data: { revokedAt: new Date() },
+      });
+    }
+
+    await tx.refreshToken.create({
+      data: { tokenHash: hash, userId, expiresAt },
+    });
+  });
+
+  // Set the cookie only after the database transaction has committed.
   setRefreshCookie(res, raw, expiresAt);
   return accessToken;
+}
+
+// One-shot verification tokens live 24 hours. Only their SHA-256 hashes are stored.
+const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+
+async function createVerificationToken(userId: string): Promise<string> {
+  const raw = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
+
+  await prisma.emailVerificationToken.deleteMany({
+    where: { userId, usedAt: null },
+  });
+
+  await prisma.emailVerificationToken.create({
+    data: {
+      tokenHash,
+      userId,
+      expiresAt: new Date(Date.now() + VERIFY_TOKEN_TTL_MS),
+    },
+  });
+
+  return raw;
 }
 
 authRouter.post('/register', validate(registerSchema), async (req, res, next) => {
@@ -70,58 +140,72 @@ authRouter.post('/register', validate(registerSchema), async (req, res, next) =>
     const { name, email, phone, password, role } = req.body as z.infer<typeof registerSchema>;
     const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) throw ApiError.conflict('Email already registered');
+
     const user = await prisma.user.create({
-      data: { name, email, phone, passwordHash: await hashPassword(password), role },
+      data: {
+        name,
+        email,
+        phone,
+        passwordHash: await hashPassword(password),
+        role,
+      },
     });
-    // Email verification is best-effort: a missing/failing provider must
-    // never block registration. The user can request a new link anytime
-    // via POST /auth/resend-verification.
-    const raw = await createVerificationToken(user.id);
-    await sendVerificationEmail(user, raw);
-    const accessToken = await issueSession(res, user.id, user.role);
+
+    // Email delivery is best-effort. A mail-provider outage must not leave
+    // the user created but unable to complete registration/login.
+    const verificationRaw = await createVerificationToken(user.id);
+    try {
+      await sendVerificationEmail(user, verificationRaw);
+    } catch (emailError) {
+      console.error('Failed to send verification email after registration:', emailError);
+    }
+
+    const previousRefreshToken = req.cookies?.[config.jwt.refreshCookieName] as string | undefined;
+    const accessToken = await issueSession(res, user.id, user.role, previousRefreshToken);
+
     res.status(201).json({ accessToken, user: serializeUser(user) });
   } catch (err) {
     next(err);
   }
 });
 
-// One-shot verification tokens live 24 hours. Same storage pattern as
-// password-reset tokens: the raw value is emailed, only its sha256 is stored.
-const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
-
-async function createVerificationToken(userId: string): Promise<string> {
-  const raw = crypto.randomBytes(32).toString('base64url');
-  const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
-  // One live token per user: drop any earlier unused ones.
-  await prisma.emailVerificationToken.deleteMany({ where: { userId, usedAt: null } });
-  await prisma.emailVerificationToken.create({
-    data: { tokenHash, userId, expiresAt: new Date(Date.now() + VERIFY_TOKEN_TTL_MS) },
-  });
-  return raw;
-}
-
 const verifyEmailSchema = z.object({
   token: z.string().min(1),
 });
 
-/**
- * POST /auth/verify-email — consume a verification token.
- * Single use, 24h. Sets emailVerified on the user. Login is not blocked
- * for unverified users (registration still issues a session), so this is
- * a trust flag the frontend can show, not a login gate.
- */
+/** Consume a verification token exactly once and mark the account verified. */
 authRouter.post('/verify-email', validate(verifyEmailSchema), async (req, res, next) => {
   try {
     const { token } = req.body as z.infer<typeof verifyEmailSchema>;
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const stored = await prisma.emailVerificationToken.findUnique({ where: { tokenHash } });
-    if (!stored || stored.usedAt || stored.expiresAt < new Date()) {
+    const now = new Date();
+
+    if (!stored || stored.usedAt || stored.expiresAt <= now) {
       throw ApiError.validation('Invalid or expired verification token');
     }
-    await prisma.$transaction([
-      prisma.user.update({ where: { id: stored.userId }, data: { emailVerified: true } }),
-      prisma.emailVerificationToken.update({ where: { id: stored.id }, data: { usedAt: new Date() } }),
-    ]);
+
+    await prisma.$transaction(async (tx) => {
+      // Conditional update prevents two concurrent requests consuming one token.
+      const consumed = await tx.emailVerificationToken.updateMany({
+        where: {
+          id: stored.id,
+          usedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { usedAt: now },
+      });
+
+      if (consumed.count !== 1) {
+        throw ApiError.validation('Invalid or expired verification token');
+      }
+
+      await tx.user.update({
+        where: { id: stored.userId },
+        data: { emailVerified: true },
+      });
+    });
+
     res.json({ message: 'Email verified successfully.' });
   } catch (err) {
     next(err);
@@ -132,20 +216,17 @@ const resendVerificationSchema = z.object({
   email: z.string().email().transform((e) => e.toLowerCase()),
 });
 
-/**
- * POST /auth/resend-verification — send a fresh verification link.
- * Always answers 200 with the same message, so the endpoint cannot be
- * used to enumerate accounts. No-op when the account does not exist or
- * is already verified.
- */
 authRouter.post('/resend-verification', validate(resendVerificationSchema), async (req, res, next) => {
   try {
     const { email } = req.body as z.infer<typeof resendVerificationSchema>;
     const user = await prisma.user.findUnique({ where: { email } });
+
     if (user && !user.emailVerified) {
       const raw = await createVerificationToken(user.id);
       await sendVerificationEmail(user, raw);
     }
+
+    // Same response whether the account exists or not, to prevent enumeration.
     res.json({
       message: 'If an account exists for this email and is not yet verified, a verification link has been sent.',
     });
@@ -158,21 +239,20 @@ authRouter.post('/login', validate(loginSchema), async (req, res, next) => {
   try {
     const { email, password } = req.body as z.infer<typeof loginSchema>;
     const user = await prisma.user.findUnique({ where: { email } });
-    const ok = user ? await verifyPassword(password, user.passwordHash) : await verifyAgainstDummy(password);
+    const ok = user
+      ? await verifyPassword(password, user.passwordHash)
+      : await verifyAgainstDummy(password);
+
     if (!user || !ok) {
       throw ApiError.unauthorized('Invalid email or password');
     }
-    if (user.banned) throw ApiError.forbidden('This account has been suspended');
-    const accessToken = await issueSession(res, user.id, user.role);
-    const refreshToken = req.cookies?.[config.jwt.refreshCookieName] as string | undefined;
-    if (refreshToken) {
-      // If the user already had a refresh token, revoke it. This is not strictly necessary, but it
-      // keeps the database cleaner and avoids having multiple valid refresh tokens for the same user.
-      await prisma.refreshToken.updateMany({
-        where: { tokenHash: hashRefreshToken(refreshToken) },
-        data: { revokedAt: new Date() },
-      });
+
+    if (user.banned) {
+      throw ApiError.forbidden('This account has been suspended');
     }
+
+    const previousRefreshToken = req.cookies?.[config.jwt.refreshCookieName] as string | undefined;
+    const accessToken = await issueSession(res, user.id, user.role, previousRefreshToken);
 
     res.json({ accessToken, user: serializeUser(user) });
   } catch (err) {
@@ -180,38 +260,39 @@ authRouter.post('/login', validate(loginSchema), async (req, res, next) => {
   }
 });
 
-// One-shot reset tokens live 1 hour. The raw value is delivered to the user;
-// only its sha256 is stored, exactly like refresh tokens.
+// One-shot password-reset tokens live one hour. Only their hashes are stored.
 const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 
 const forgotPasswordSchema = z.object({
   email: z.string().email().transform((e) => e.toLowerCase()),
 });
 
-/**
- * POST /auth/forgot-password — request a password reset.
- * Always answers 200 with the same message, whether or not the email is
- * registered, so the endpoint cannot be used to enumerate accounts.
- * The reset link is emailed via Resend when RESEND_API_KEY is set. Outside
- * production the token is also returned once in the response so the flow
- * stays usable and testable without a mail provider.
- */
 authRouter.post('/forgot-password', validate(forgotPasswordSchema), async (req, res, next) => {
   try {
     const { email } = req.body as z.infer<typeof forgotPasswordSchema>;
     const user = await prisma.user.findUnique({ where: { email } });
     let resetToken: string | undefined;
+
     if (user) {
       const raw = crypto.randomBytes(32).toString('base64url');
       const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
-      // One live token per user: drop any earlier unused ones.
-      await prisma.passwordResetToken.deleteMany({ where: { userId: user.id, usedAt: null } });
-      await prisma.passwordResetToken.create({
-        data: { tokenHash, userId: user.id, expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS) },
+
+      await prisma.passwordResetToken.deleteMany({
+        where: { userId: user.id, usedAt: null },
       });
+
+      await prisma.passwordResetToken.create({
+        data: {
+          tokenHash,
+          userId: user.id,
+          expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
+        },
+      });
+
       await sendPasswordResetEmail(user, raw);
       if (config.env !== 'production') resetToken = raw;
     }
+
     res.json({
       message: 'If an account exists for this email, a password reset link has been sent.',
       ...(resetToken ? { resetToken } : {}),
@@ -231,83 +312,167 @@ const resetPasswordSchema = z.object({
     .regex(/[0-9]/, 'Password must contain a digit'),
 });
 
-/**
- * POST /auth/reset-password — consume a reset token and set a new password.
- * The token is single-use and expires after 1 hour. On success every
- * refresh token of the user is revoked, so all sessions must log in again
- * with the new password (a reset may mean the old credentials leaked).
- */
 authRouter.post('/reset-password', validate(resetPasswordSchema), async (req, res, next) => {
   try {
     const { token, password } = req.body as z.infer<typeof resetPasswordSchema>;
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const stored = await prisma.passwordResetToken.findUnique({ where: { tokenHash } });
-    if (!stored || stored.usedAt || stored.expiresAt < new Date()) {
+    const now = new Date();
+
+    if (!stored || stored.usedAt || stored.expiresAt <= now) {
       throw ApiError.validation('Invalid or expired reset token');
     }
-    await prisma.$transaction([
-      prisma.user.update({ where: { id: stored.userId }, data: { passwordHash: await hashPassword(password) } }),
-      prisma.passwordResetToken.update({ where: { id: stored.id }, data: { usedAt: new Date() } }),
-      prisma.refreshToken.updateMany({ where: { userId: stored.userId, revokedAt: null }, data: { revokedAt: new Date() } }),
-    ]);
+
+    const passwordHash = await hashPassword(password);
+
+    await prisma.$transaction(async (tx) => {
+      // Consume the reset token conditionally to prevent concurrent reuse.
+      const consumed = await tx.passwordResetToken.updateMany({
+        where: {
+          id: stored.id,
+          usedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { usedAt: now },
+      });
+
+      if (consumed.count !== 1) {
+        throw ApiError.validation('Invalid or expired reset token');
+      }
+
+      await tx.user.update({
+        where: { id: stored.userId },
+        data: { passwordHash },
+      });
+
+      // A password reset ends all active sessions for this account.
+      await tx.refreshToken.updateMany({
+        where: { userId: stored.userId, revokedAt: null },
+        data: { revokedAt: now },
+      });
+    });
+
+    clearRefreshCookie(res);
     res.json({ message: 'Password has been reset. Please log in with your new password.' });
   } catch (err) {
     next(err);
   }
 });
 
+/**
+ * Refresh access token and rotate the refresh token.
+ * The old token is claimed with a conditional update inside the same
+ * transaction that creates its replacement. Only one concurrent request
+ * can successfully rotate a given token; a losing request cannot create
+ * an orphan replacement token.
+ *
+ * We intentionally do not revoke every session belonging to the user when
+ * an already-rotated token is presented. Without a session-family column in
+ * the Prisma schema, doing that would log out unrelated devices and can turn
+ * two nearly simultaneous browser refreshes into a global logout.
+ */
 authRouter.post('/refresh', async (req, res, next) => {
   try {
     const raw = req.cookies?.[config.jwt.refreshCookieName] as string | undefined;
-    if (!raw) throw ApiError.unauthorized('No refresh token');
-    const stored = await prisma.refreshToken.findUnique({
-      where: { tokenHash: hashRefreshToken(raw) },
-      include: { user: true },
-    });
-    if (stored && stored.revokedAt) {
-      // Reuse of an already-rotated token means the raw token leaked: kill the
-      // whole session family so the legitimate user's other devices force re-login.
-      await prisma.refreshToken.updateMany({
-        where: { userId: stored.userId, revokedAt: null },
-        data: { revokedAt: new Date() },
+    if (!raw) {
+      throw ApiError.unauthorized('No refresh token');
+    }
+
+    const tokenHash = hashRefreshToken(raw);
+    const now = new Date();
+
+    const session = await prisma.$transaction(async (tx) => {
+      const stored = await tx.refreshToken.findUnique({
+        where: { tokenHash },
+        include: { user: true },
       });
-      throw ApiError.unauthorized('Refresh token reuse detected; all sessions revoked');
-    }
-    if (!stored || stored.expiresAt < new Date()) {
-      throw ApiError.unauthorized('Refresh token expired or revoked');
-    }
-    if (stored.user.banned) throw ApiError.forbidden('This account has been suspended');
-    // rotate
-    const { raw: newRaw, hash: newHash } = generateRefreshToken();
-    const expiresAt = new Date(Date.now() + config.jwt.refreshTtlDays * 24 * 3600 * 1000);
-    const replacement = await prisma.refreshToken.create({
-      data: { tokenHash: newHash, userId: stored.userId, expiresAt },
+
+      if (!stored) {
+        clearRefreshCookie(res);
+        throw ApiError.unauthorized('Refresh token not found');
+      }
+
+      // A rotated token can be submitted by another tab/request that started
+      // before the first refresh completed. Reject it, but do not clear the
+      // browser cookie or revoke other device sessions.
+      if (stored.revokedAt) {
+        throw ApiError.unauthorized('Refresh token has already been used');
+      }
+
+      if (stored.expiresAt <= now) {
+        clearRefreshCookie(res);
+        throw ApiError.unauthorized('Refresh token expired');
+      }
+
+      if (stored.user.banned) {
+        clearRefreshCookie(res);
+        throw ApiError.forbidden('This account has been suspended');
+      }
+
+      const { raw: newRaw, hash: newHash } = generateRefreshToken();
+      const expiresAt = new Date(Date.now() + config.jwt.refreshTtlDays * 24 * 60 * 60 * 1000);
+
+      const replacement = await tx.refreshToken.create({
+        data: {
+          tokenHash: newHash,
+          userId: stored.userId,
+          expiresAt,
+        },
+      });
+
+      // Atomic compare-and-set: if another request already rotated this row,
+      // count will be zero and throwing rolls back the replacement creation.
+      const claimed = await tx.refreshToken.updateMany({
+        where: {
+          id: stored.id,
+          revokedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: {
+          revokedAt: now,
+          replacedBy: replacement.id,
+        },
+      });
+
+      if (claimed.count !== 1) {
+        throw ApiError.unauthorized('Refresh token has already been used');
+      }
+
+      return {
+        newRaw,
+        expiresAt,
+        user: stored.user,
+        accessToken: signAccessToken(stored.user.id, stored.user.role),
+      };
     });
-    await prisma.refreshToken.update({
-      where: { id: stored.id },
-      data: { revokedAt: new Date(), replacedBy: replacement.id },
+
+    // Set cookie only after rotation has committed successfully.
+    setRefreshCookie(res, session.newRaw, session.expiresAt);
+    res.json({
+      accessToken: session.accessToken,
+      user: serializeUser(session.user),
     });
-    setRefreshCookie(res, newRaw, expiresAt);
-    const accessToken = signAccessToken(stored.user.id, stored.user.role);
-    res.json({ accessToken, user: serializeUser(stored.user) });
   } catch (err) {
     next(err);
   }
 });
 
-// No bearer required: an expired access token must not leave the refresh cookie alive after "log out".
+// Logout does not require a valid access token; it revokes the refresh cookie.
 authRouter.post('/logout', async (req, res, next) => {
   try {
     const raw = req.cookies?.[config.jwt.refreshCookieName] as string | undefined;
+
     if (raw) {
       await prisma.refreshToken.updateMany({
-        where: { tokenHash: hashRefreshToken(raw) },
+        where: {
+          tokenHash: hashRefreshToken(raw),
+          revokedAt: null,
+        },
         data: { revokedAt: new Date() },
       });
     }
-    // Clear with the same attributes the cookie was set with, or the
-    // browser keeps the Secure / SameSite=None cookie after "log out".
-    res.clearCookie(config.jwt.refreshCookieName, refreshCookieOptions());
+
+    clearRefreshCookie(res);
     res.status(204).end();
   } catch (err) {
     next(err);

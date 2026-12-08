@@ -4,7 +4,6 @@ import cors from 'cors';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
-import path from 'path';
 import { config } from './config';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
@@ -27,21 +26,27 @@ import { docsRouter } from './docs/docs.routes';
 export function createApp() {
   const app = express();
 
+  // Required behind Vercel/reverse proxies so secure cookies are handled correctly.
   app.set('trust proxy', 1);
+
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-  app.use(compression()); // gzip/deflate JSON and text; skips already-compressed images
+  app.use(compression());
+
   app.use(
     cors({
       origin(origin, cb) {
-        // allow same-origin/no-origin (curl, mobile) and the allowlist
+        // Never use '*' with credentials. FRONTEND_URL must be the exact origin.
+        // Allow requests without Origin (curl/mobile/server-to-server) as before.
         if (!origin || config.corsOrigins.includes(origin)) return cb(null, true);
-        // Disallowed origin: send no CORS headers (browser blocks the response) instead of raising a 500.
         cb(null, false);
       },
       credentials: true,
+      optionsSuccessStatus: 204,
     }),
   );
+
   app.use(express.json({ limit: '1mb' }));
+  // cookieParser must run before the auth routes.
   app.use(cookieParser());
   app.use(requestLogger);
 
@@ -53,6 +58,7 @@ export function createApp() {
     skip: () => config.env === 'test',
     message: { error: { code: 'RATE_LIMITED', message: 'Too many requests, slow down' } },
   });
+
   const authLimiter = rateLimit({
     windowMs: 60_000,
     limit: config.rateLimit.authMaxPerMin,
@@ -71,10 +77,10 @@ export function createApp() {
   app.use('/api/v1/users', usersRouter);
   app.use('/api/v1/properties', propertiesRouter);
   app.use('/api/v1/owner', ownerStatsRouter);
-  app.use('/api/v1', toursRouter); // /properties/:id/tour* and /tours/*
+  app.use('/api/v1', toursRouter);
   app.use('/api/v1/favorites', favoritesRouter);
-  app.use('/api/v1', compareRouter); // /compare and /comparisons
-  app.use('/api/v1', reviewsRouter); // /properties/:id/reviews (POST) and /reviews/:id
+  app.use('/api/v1', compareRouter);
+  app.use('/api/v1', reviewsRouter);
   app.use('/api/v1/notifications', notificationsRouter);
   app.use('/api/v1/uploads', uploadsRouter);
   app.use('/api/v1/admin', adminRouter);
@@ -82,5 +88,6 @@ export function createApp() {
 
   app.use(notFoundHandler);
   app.use(errorHandler);
+
   return app;
 }
