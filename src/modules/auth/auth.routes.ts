@@ -164,6 +164,16 @@ authRouter.post('/login', validate(loginSchema), async (req, res, next) => {
     }
     if (user.banned) throw ApiError.forbidden('This account has been suspended');
     const accessToken = await issueSession(res, user.id, user.role);
+    const refreshToken = req.cookies?.[config.jwt.refreshCookieName] as string | undefined;
+    if (refreshToken) {
+      // If the user already had a refresh token, revoke it. This is not strictly necessary, but it
+      // keeps the database cleaner and avoids having multiple valid refresh tokens for the same user.
+      await prisma.refreshToken.updateMany({
+        where: { tokenHash: hashRefreshToken(refreshToken) },
+        data: { revokedAt: new Date() },
+      });
+    }
+
     res.json({ accessToken, user: serializeUser(user) });
   } catch (err) {
     next(err);
